@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt, QThreadPool, Slot
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -27,10 +28,13 @@ from PySide6.QtWidgets import (
 )
 
 from nfrenamer.cli import plan_renames, write_csv
+from nfrenamer.llm.config import LLMSettings, load_settings
 from nfrenamer.models import DocumentResult, RowStatus
 from nfrenamer.renamer.naming import build_filename
 from nfrenamer.renamer.undo import apply_renames, undo_last_batch
-from nfrenamer.ui.workers import ScanWorker
+from nfrenamer.ui.llm_dialog import LLMSettingsDialog
+from nfrenamer.ui.model_library_dialog import ModelLibraryDialog
+from nfrenamer.ui.workers import AIReanalysisWorker, ScanWorker
 
 COL_FILE = 0
 COL_TYPE = 1
@@ -42,6 +46,9 @@ COL_NAME = 6
 COL_SOURCE = 7
 COL_CONFIDENCE = 8
 COL_STATUS = 9
+COL_AI_TYPE = 10
+COL_AI_DATE = 11
+COL_AI_TIME = 12
 TABLE_HEADERS = [
     "Arquivo",
     "Tipo",
@@ -53,6 +60,9 @@ TABLE_HEADERS = [
     "Fonte da data",
     "Confiança",
     "Status",
+    "Tipo IA",
+    "Data IA",
+    "Hora IA",
 ]
 
 
@@ -63,6 +73,13 @@ class MainWindow(QMainWindow):
         self.resize(1500, 850)
         self._results: list[DocumentResult] = []
         self._worker: ScanWorker | None = None
+        self._ai_worker: AIReanalysisWorker | None = None
+        self._settings_load_error: str | None = None
+        try:
+            self._llm_settings: LLMSettings = load_settings()
+        except Exception as exc:
+            self._llm_settings = LLMSettings()
+            self._settings_load_error = str(exc)
         self._preview_pixmap = QPixmap()
         self._loading_table = False
         self._pool = QThreadPool.globalInstance()
@@ -76,17 +93,22 @@ class MainWindow(QMainWindow):
         self.folder_label = QLabel("Pasta: nenhuma selecionada")
         self.open_folder_button = QPushButton("Abrir pasta")
         self.process_button = QPushButton("Processar")
+        self.model_library_button = QPushButton("Biblioteca de modelos")
         self.cancel_button = QPushButton("Cancelar")
         self.cancel_button.setEnabled(False)
         folder_row.addWidget(self.folder_label, 1)
         folder_row.addWidget(self.open_folder_button)
         folder_row.addWidget(self.process_button)
+        folder_row.addWidget(self.model_library_button)
         folder_row.addWidget(self.cancel_button)
         layout.addLayout(folder_row)
 
         action_row = QHBoxLayout()
         self.filter_combo = QComboBox()
         self.filter_combo.addItems(["Todos", "Precisa de revisão", "Erros", "OK"])
+        self.reanalyze_button = QPushButton("Reanalisar com IA")
+        self.reanalyze_button.setEnabled(False)
+        self.configure_llm_button = QPushButton("Configurar IA local")
         self.confirm_button = QPushButton("Confirmar seleção")
         self.apply_button = QPushButton("Aplicar renomeação")
         self.undo_button = QPushButton("Desfazer último lote")
@@ -95,6 +117,8 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.filter_combo)
         action_row.addStretch(1)
         for button in (
+            self.reanalyze_button,
+            self.configure_llm_button,
             self.confirm_button,
             self.apply_button,
             self.undo_button,
@@ -139,7 +163,7 @@ class MainWindow(QMainWindow):
         bottom_row = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
-        self.status_label = QLabel("OCR local • RapidOCR/ONNX Runtime CPU")
+        self.status_label = QLabel(self._backend_label())
         bottom_row.addWidget(self.progress, 1)
         bottom_row.addWidget(self.status_label)
         layout.addLayout(bottom_row)
@@ -147,13 +171,17 @@ class MainWindow(QMainWindow):
 
         self.open_folder_button.clicked.connect(self._choose_folder)
         self.process_button.clicked.connect(self._start_scan)
+        self.model_library_button.clicked.connect(self._open_model_library)
         self.cancel_button.clicked.connect(self._cancel_scan)
         self.filter_combo.currentIndexChanged.connect(self._apply_filter)
+        self.reanalyze_button.clicked.connect(self._reanalyze_selected)
+        self.configure_llm_button.clicked.connect(self._configure_llm)
         self.confirm_button.clicked.connect(self._confirm_selected)
         self.apply_button.clicked.connect(self._apply_renames)
         self.undo_button.clicked.connect(self._undo)
         self.export_button.clicked.connect(self._export_csv)
         self.table.itemSelectionChanged.connect(self._show_selected_preview)
+        self.table.itemSelectionChanged.connect(self._update_ai_controls)
         self.table.itemChanged.connect(self._on_item_changed)
         self.zoom_slider.valueChanged.connect(self._render_preview)
 
@@ -179,10 +207,11 @@ class MainWindow(QMainWindow):
             )
             return
         self.process_button.setEnabled(False)
+        self.reanalyze_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.progress.setRange(0, 0)
         self.status_label.setText("Preparando leitura local...")
-        self._worker = ScanWorker(folder)
+        self._worker = ScanWorker(folder, self._llm_settings)
         self._worker.signals.progress.connect(self._on_progress)
         self._worker.signals.finished.connect(self._on_scan_finished)
         self._pool.start(self._worker)
@@ -208,8 +237,11 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 1)
         self.progress.setValue(1)
         prefix = "Leitura cancelada" if was_cancelled else "Leitura concluída"
-        self.status_label.setText(f"{prefix}: {len(self._results)} documento(s).")
+        self.status_label.setText(
+            f"{prefix}: {len(self._results)} documento(s). • {self._backend_label()}"
+        )
         self._worker = None
+        self._update_ai_controls()
 
     def _populate_table(self) -> None:
         self._loading_table = True
@@ -227,6 +259,9 @@ class MainWindow(QMainWindow):
                 result.date_source or "",
                 "" if result.confidence is None else f"{result.confidence:.3f}",
                 result.status.value,
+                result.ai_document_type or "",
+                result.ai_transaction_date.isoformat() if result.ai_transaction_date else "",
+                result.ai_transaction_time or "",
             ]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -236,10 +271,96 @@ class MainWindow(QMainWindow):
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 if column == COL_FILE:
                     item.setData(Qt.ItemDataRole.UserRole, row)
+                elif column == COL_STATUS and result.message:
+                    item.setToolTip(result.message)
                 self.table.setItem(row, column, item)
         self.table.setSortingEnabled(True)
         self._loading_table = False
         self._apply_filter()
+
+    def _backend_label(self) -> str:
+        if self._settings_load_error:
+            return "OCR local • configuração da IA indisponível"
+        model = self._llm_settings.fallback_model or self._llm_settings.model
+        if not model:
+            return "OCR local • IA local desativada"
+        return f"OCR local • LM Studio: {model}"
+
+    @Slot()
+    def _configure_llm(self) -> None:
+        dialog = LLMSettingsDialog(self._llm_settings, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._llm_settings = dialog.settings
+            self._settings_load_error = None
+            self.status_label.setText(self._backend_label())
+            self._update_ai_controls()
+
+    @Slot()
+    def _open_model_library(self) -> None:
+        dialog = ModelLibraryDialog(self._llm_settings, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._llm_settings = dialog.settings
+            self.status_label.setText(self._backend_label())
+            self._update_ai_controls()
+
+    @Slot()
+    def _update_ai_controls(self) -> None:
+        has_model = bool(self._llm_settings.fallback_model or self._llm_settings.model)
+        has_selection = len(self.table.selectionModel().selectedRows()) == 1
+        self.reanalyze_button.setEnabled(
+            has_model and has_selection and self._ai_worker is None and self._worker is None
+        )
+
+    @Slot()
+    def _reanalyze_selected(self) -> None:
+        selected = self.table.selectionModel().selectedRows()
+        if len(selected) != 1:
+            QMessageBox.information(
+                self, "Selecione um documento", "Selecione uma única linha para reanalisar com IA."
+            )
+            return
+        row = selected[0].row()
+        file_item = self.table.item(row, COL_FILE)
+        if file_item is None:
+            return
+        result_index = file_item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(result_index, int) or not 0 <= result_index < len(self._results):
+            return
+        if not (self._llm_settings.fallback_model or self._llm_settings.model):
+            QMessageBox.information(
+                self,
+                "Modelo não configurado",
+                "Abra ‘Configurar IA local’, carregue um modelo de visão no LM Studio "
+                "e escolha o modelo.",
+            )
+            return
+        self.reanalyze_button.setEnabled(False)
+        self.process_button.setEnabled(False)
+        self.status_label.setText("Reanalisando com IA local…")
+        self._ai_worker = AIReanalysisWorker(
+            result_index,
+            self._results[result_index],
+            self._llm_settings,
+        )
+        self._ai_worker.signals.finished.connect(self._on_ai_reanalysis_finished)
+        self._pool.start(self._ai_worker)
+
+    @Slot(int, object, str)
+    def _on_ai_reanalysis_finished(self, result_index: int, result: object, error: str) -> None:
+        self._ai_worker = None
+        self.process_button.setEnabled(True)
+        if error:
+            self.status_label.setText(f"Falha na reanálise • {self._backend_label()}")
+            QMessageBox.warning(self, "Reanálise não concluída", error)
+            self._update_ai_controls()
+            return
+        if isinstance(result, DocumentResult) and 0 <= result_index < len(self._results):
+            self._results[result_index] = result
+            self._populate_table()
+            self.status_label.setText(
+                f"Reanálise concluída; confira a linha • {self._backend_label()}"
+            )
+        self._update_ai_controls()
 
     @Slot()
     def _on_item_changed(self, item: QTableWidgetItem) -> None:

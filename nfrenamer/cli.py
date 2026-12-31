@@ -29,6 +29,9 @@ CSV_FIELDS = [
     "confianca",
     "status",
     "mensagem",
+    "tipo_ia",
+    "data_ia",
+    "hora_ia",
 ]
 
 
@@ -94,6 +97,11 @@ def write_csv(path: Path, results: list[DocumentResult]) -> None:
                     "confianca": "" if result.confidence is None else f"{result.confidence:.3f}",
                     "status": result.status.value,
                     "mensagem": result.message or "",
+                    "tipo_ia": result.ai_document_type or "",
+                    "data_ia": result.ai_transaction_date.isoformat()
+                    if result.ai_transaction_date
+                    else "",
+                    "hora_ia": result.ai_transaction_time or "",
                 }
             )
 

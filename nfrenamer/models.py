@@ -31,6 +31,9 @@ class DocumentResult(BaseModel):
     date_source: str | None = None
     confidence: float | None = Field(default=None, ge=0, le=1)
     proposed_filename: str = ""
+    ai_document_type: str | None = None
+    ai_transaction_date: date | None = None
+    ai_transaction_time: str | None = None
     status: RowStatus = RowStatus.REVIEW
     message: str | None = None
 
